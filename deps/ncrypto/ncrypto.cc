@@ -503,16 +503,31 @@ Buffer<void> DataPointer::release() {
   return buf;
 }
 
+void DataPointer::truncate(size_t len) {
+  if (len >= len_) return;
+  if (data_ != nullptr) {
+    OPENSSL_cleanse(static_cast<unsigned char*>(data_) + len, len_ - len);
+  }
+  len_ = len;
+}
+
 DataPointer DataPointer::resize(size_t len) {
   const size_t actual_len = std::min(len_, len);
   if (actual_len == len_) return std::move(*this);
+  if (data_ == nullptr) return {};
 
-  auto buf = release();
-  if (actual_len == 0) return DataPointer(buf.data, actual_len);
+  if (!secure_ && actual_len != 0) {
+    MarkPopErrorOnReturn mark_pop_error_on_return;
+    if (auto* data = OPENSSL_realloc(data_, actual_len)) {
+      data_ = data;
+      len_ = actual_len;
+      return std::move(*this);
+    }
+  }
 
-  buf.data = OPENSSL_realloc(buf.data, actual_len);
-  buf.len = actual_len;
-  return DataPointer(buf);
+  // Keep the allocation when it cannot be resized.
+  truncate(actual_len);
+  return std::move(*this);
 }
 
 // ============================================================================
@@ -640,8 +655,7 @@ size_t BignumPointer::encodeInto(unsigned char* out) const {
 }
 
 size_t BignumPointer::encodePaddedInto(unsigned char* out, size_t size) const {
-  if (!bn_) return 0;
-  return BN_bn2binpad(bn_.get(), out, size);
+  return EncodePaddedInto(bn_.get(), out, size);
 }
 
 DataPointer BignumPointer::Encode(const BIGNUM* bn) {
@@ -667,17 +681,23 @@ std::optional<unsigned long> BignumPointer::getWord()  // NOLINT(runtime/int)
 }
 
 DataPointer BignumPointer::EncodePadded(const BIGNUM* bn, size_t s) {
-  if (bn == nullptr) return DataPointer();
-  size_t size = std::max(s, static_cast<size_t>(GetByteCount(bn)));
+  if (bn == nullptr) return {};
+  const size_t size = std::max(s, static_cast<size_t>(GetByteCount(bn)));
+  if (size > INT_MAX) return {};
+
+  const int width = static_cast<int>(size);
   auto buf = DataPointer::Alloc(size);
-  BN_bn2binpad(bn, reinterpret_cast<unsigned char*>(buf.get()), size);
+  if (!buf || BN_bn2binpad(bn, buf.get<unsigned char>(), width) != width) {
+    return {};
+  }
   return buf;
 }
 size_t BignumPointer::EncodePaddedInto(const BIGNUM* bn,
                                        unsigned char* out,
                                        size_t size) {
   if (bn == nullptr) return 0;
-  return BN_bn2binpad(bn, out, size);
+  const int written = BN_bn2binpad(bn, out, size);
+  return written < 0 ? 0 : static_cast<size_t>(written);
 }
 
 int BignumPointer::operator<=>(const BignumPointer& other) const noexcept {
@@ -789,7 +809,7 @@ bool BignumPointer::generate(const PrimeConfig& params,
   if (innerCb != nullptr) {
     cb = BignumGenCallbackPointer(BN_GENCB_new());
     if (!cb) [[unlikely]]
-      return -1;
+      return false;
     BN_GENCB_set(
         cb.get(),
         [](int a, int b, BN_GENCB* ctx) mutable -> int {
@@ -1973,7 +1993,7 @@ X509Pointer X509View::clone() const {
 Result<X509Pointer, int> X509Pointer::Parse(
     Buffer<const unsigned char> buffer) {
   ClearErrorOnReturn clearErrorOnReturn;
-  BIOPointer bio(BIO_new_mem_buf(buffer.data, buffer.len));
+  auto bio = BIOPointer::New(buffer);
   if (!bio) return Result<X509Pointer, int>(ERR_get_error());
 
   X509Pointer pem(
@@ -2194,7 +2214,15 @@ BIOPointer BIOPointer::New(const BIO_METHOD* method) {
 }
 
 BIOPointer BIOPointer::New(const void* data, size_t len) {
-  return BIOPointer(BIO_new_mem_buf(data, len));
+#if NCRYPTO_USE_BORINGSSL
+  using BioLength = ossl_ssize_t;
+#elif NCRYPTO_USE_OPENSSL_PROVIDER
+  using BioLength = int;
+#else
+#error "Unsupported crypto backend"
+#endif
+  if (!std::in_range<BioLength>(len)) return {};
+  return BIOPointer(BIO_new_mem_buf(data, static_cast<BioLength>(len)));
 }
 
 BIOPointer BIOPointer::NewFile(const char* filename, const char* mode) {
@@ -3428,7 +3456,7 @@ DataPointer argon2(const Buffer<const char>& pass,
   }
 
   std::vector<OSSL_PARAM> params;
-  params.reserve(9);
+  params.reserve(10);
 
   params.push_back(OSSL_PARAM_construct_octet_string(
       OSSL_KDF_PARAM_PASSWORD,
@@ -3443,6 +3471,8 @@ DataPointer argon2(const Buffer<const char>& pass,
   params.push_back(
       OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &memcost));
   params.push_back(OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &iter));
+  params.push_back(
+      OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_VERSION, &version));
 
   if (ad.len != 0) {
     params.push_back(OSSL_PARAM_construct_octet_string(
@@ -3471,15 +3501,18 @@ DataPointer argon2(const Buffer<const char>& pass,
 
 EVPKeyPointer::PrivateKeyEncodingConfig::PrivateKeyEncodingConfig(
     const PrivateKeyEncodingConfig& other)
-    : PrivateKeyEncodingConfig(
-          other.output_key_object, other.format, other.type) {
-  cipher = other.cipher;
-  if (other.passphrase.has_value()) {
-    auto& otherPassphrase = other.passphrase.value();
-    auto newPassphrase = DataPointer::Alloc(otherPassphrase.size());
-    memcpy(newPassphrase.get(), otherPassphrase.get(), otherPassphrase.size());
-    passphrase = std::move(newPassphrase);
+    : AsymmetricKeyEncodingConfig(other), cipher(other.cipher) {
+  if (!other.passphrase.has_value()) return;
+  const auto& source = *other.passphrase;
+  if (!source || source.size() == 0) {
+    passphrase.emplace(nullptr, source.size());
+    return;
   }
+  // Keep the length on allocation failure so a failed copy cannot be used
+  // as an empty passphrase.
+  auto copy = DataPointer::Alloc(source.size());
+  if (copy) memcpy(copy.get(), source.get(), source.size());
+  passphrase = std::move(copy);
 }
 
 EVPKeyPointer::AsymmetricKeyEncodingConfig::AsymmetricKeyEncodingConfig(
@@ -4643,6 +4676,9 @@ EVPKeyPointer::ParseKeyResult EVPKeyPointer::TryParsePrivateKey(
     const PrivateKeyEncodingConfig& config,
     const Buffer<const unsigned char>& buffer) {
   ERR_clear_error();
+  if (config.hasFailedPassphrase()) {
+    return ParseKeyResult(PKParseError::FAILED);
+  }
   static constexpr auto keyOrError = [](EVPKeyPointer pkey,
                                         bool had_passphrase = false) {
     if (unsigned long err = ERR_peek_error()) {  // NOLINT(runtime/int)
@@ -4802,7 +4838,7 @@ EVPKeyPointer::ParseKeyResult EVPKeyPointer::TryLoadPrivateKeyFromStore(
 
 Result<BIOPointer, bool> EVPKeyPointer::writePrivateKey(
     const PrivateKeyEncodingConfig& config) const {
-  if (config.format == PKFormatType::JWK) {
+  if (config.format == PKFormatType::JWK || config.hasFailedPassphrase()) {
     return Result<BIOPointer, bool>(false);
   }
 
@@ -6092,7 +6128,7 @@ int Cipher::bytesToKey(const Digest& digest,
                        unsigned char* key,
                        unsigned char* iv) const {
   return EVP_BytesToKey(
-      *this, Digest::MD5, nullptr, input.data, input.len, 1, key, iv);
+      *this, digest, nullptr, input.data, input.len, 1, key, iv);
 }
 
 // ============================================================================
@@ -6304,40 +6340,18 @@ bool CipherCtxPointer::getAeadTag(size_t len, unsigned char* out) {
 
 // ============================================================================
 
-ECDSASigPointer::ECDSASigPointer() : sig_(nullptr) {}
-ECDSASigPointer::ECDSASigPointer(ECDSA_SIG* sig) : sig_(sig) {
-  if (sig_) {
-    ECDSA_SIG_get0(sig_.get(), &pr_, &ps_);
-  }
-}
-ECDSASigPointer::ECDSASigPointer(ECDSASigPointer&& other) noexcept
-    : sig_(other.release()) {
-  if (sig_) {
-    ECDSA_SIG_get0(sig_.get(), &pr_, &ps_);
-  }
-}
-
-ECDSASigPointer& ECDSASigPointer::operator=(ECDSASigPointer&& other) noexcept {
-  sig_.reset(other.release());
-  if (sig_) {
-    ECDSA_SIG_get0(sig_.get(), &pr_, &ps_);
-  }
-  return *this;
-}
-
-ECDSASigPointer::~ECDSASigPointer() {
-  reset();
-}
+ECDSASigPointer::ECDSASigPointer() = default;
+ECDSASigPointer::ECDSASigPointer(ECDSA_SIG* sig) : sig_(sig) {}
+ECDSASigPointer::ECDSASigPointer(ECDSASigPointer&& other) noexcept = default;
+ECDSASigPointer& ECDSASigPointer::operator=(ECDSASigPointer&& other) noexcept =
+    default;
+ECDSASigPointer::~ECDSASigPointer() = default;
 
 void ECDSASigPointer::reset(ECDSA_SIG* sig) {
-  sig_.reset();
-  pr_ = nullptr;
-  ps_ = nullptr;
+  sig_.reset(sig);
 }
 
 ECDSA_SIG* ECDSASigPointer::release() {
-  pr_ = nullptr;
-  ps_ = nullptr;
   return sig_.release();
 }
 
@@ -6351,19 +6365,22 @@ ECDSASigPointer ECDSASigPointer::Parse(const Buffer<const unsigned char>& sig) {
 }
 
 bool ECDSASigPointer::setParams(BignumPointer&& r, BignumPointer&& s) {
-  if (!sig_) return false;
-  return ECDSA_SIG_set0(sig_.get(), r.release(), s.release());
+  if (!sig_ || &r == &s) return false;
+  if (ECDSA_SIG_set0(sig_.get(), r.get(), s.get()) != 1) return false;
+  r.release();
+  s.release();
+  return true;
 }
 
 Buffer<unsigned char> ECDSASigPointer::encode() const {
-  if (!sig_)
-    return {
-        .data = nullptr,
-        .len = 0,
-    };
-  Buffer<unsigned char> buf;
-  buf.len = i2d_ECDSA_SIG(sig_.get(), &buf.data);
-  return buf;
+  if (!sig_) return {};
+  unsigned char* data = nullptr;
+  const int len = i2d_ECDSA_SIG(sig_.get(), &data);
+  if (len <= 0) {
+    OPENSSL_free(data);
+    return {};
+  }
+  return {.data = data, .len = static_cast<size_t>(len)};
 }
 
 // ============================================================================
@@ -6385,7 +6402,7 @@ ECGroupPointer::~ECGroupPointer() {
 }
 
 void ECGroupPointer::reset(EC_GROUP* group) {
-  group_.reset();
+  group_.reset(group);
 }
 
 EC_GROUP* ECGroupPointer::release() {
@@ -6597,7 +6614,7 @@ DataPointer ECKeyPointer::computeSecret(const ECPointPointer& peer) const {
   auto out = DataPointer::Alloc(out_len);
   if (!out) return {};
   if (ECDH_compute_key(
-          out.get(), out.size(), peer.get(), key_.get(), nullptr) == 0) {
+          out.get(), out.size(), peer.get(), key_.get(), nullptr) <= 0) {
     return {};
   }
   return out;
@@ -7140,6 +7157,7 @@ DataPointer EVPKeyCtxPointer::derive() const {
           ctx_.get(), static_cast<unsigned char*>(data.get()), &len) != 1) {
     return {};
   }
+  data.truncate(len);
   return data;
 }
 
@@ -7235,8 +7253,8 @@ DataPointer RSA_Cipher(const EVPKeyPointer& key,
   const Digest& mgf1_digest =
       params.mgf1_digest != nullptr ? params.mgf1_digest : params.digest;
   if (!ctx || init(ctx.get()) <= 0 || !ctx.setRsaPadding(params.padding) ||
-      (params.digest != nullptr &&
-       (!ctx.setRsaOaepMd(params.digest) || !ctx.setRsaMgf1Md(mgf1_digest)))) {
+      (params.digest != nullptr && !ctx.setRsaOaepMd(params.digest)) ||
+      (mgf1_digest != nullptr && !ctx.setRsaMgf1Md(mgf1_digest))) {
     return {};
   }
 
@@ -8280,6 +8298,7 @@ DataPointer EVPMDCtxPointer::signOneShot(
                       buf.len)) {
     return {};
   }
+  data.truncate(len);
   return data;
 }
 
@@ -8379,9 +8398,12 @@ DataPointer HMACCtxPointer::digest() {
 }
 
 bool HMACCtxPointer::digestInto(Buffer<void>* buf) {
-  if (!ctx_) return false;
+  if (!ctx_ || HMAC_CTX_get_md(ctx_.get()) == nullptr ||
+      buf->len < HMAC_size(ctx_.get())) {
+    return false;
+  }
 
-  unsigned int len = buf->len;
+  unsigned int len = 0;
   if (!HMAC_Final(ctx_.get(), static_cast<unsigned char*>(buf->data), &len)) {
     return false;
   }
