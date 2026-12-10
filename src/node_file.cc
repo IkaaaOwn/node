@@ -3651,7 +3651,8 @@ static void ReadFileUtf8(const FunctionCallbackInfo<Value>& args) {
 // the same way, with size = the bytes read so far (the data is dropped).
 //
 // JS: const job = new ReadFileJob(path, flags, limit, trackFd);
-//     job.ondone = (err, buffer, fd, size, closeErr) => {...}; job.run();
+//     job.ondone = (err, buffer, fd, size, closeErr) => {...};
+//     job.run(isPromise);
 // Exactly one of these outcomes is reported:
 //   err            -- open/fstat/read failed (any fd opened here was closed);
 //   fd >= 0, size  -- file is larger than `limit`, or not a regular file and
@@ -3696,9 +3697,11 @@ class ReadFileJob final : public AsyncWrap, public ThreadPoolWork {
       return;
     }
     job->scheduled_ = true;
+    job->is_promise_ = args[0]->IsTrue();
     // Keep the wrapper alive while the work is in flight.
     job->ClearWeak();
     FS_ASYNC_TRACE_BEGIN0(UV_FS_READ, job)
+    env->TrackFsJob(job->is_promise_);
     job->ScheduleWork();
   }
 
@@ -3795,6 +3798,7 @@ class ReadFileJob final : public AsyncWrap, public ThreadPoolWork {
   void AfterThreadPoolWork(int status) override {
     Environment* env = AsyncWrap::env();
     std::unique_ptr<ReadFileJob> self(this);
+    env->UntrackFsJob(is_promise_);
     CHECK(status == 0 || status == UV_ECANCELED);
     FS_ASYNC_TRACE_END0(UV_FS_READ, this)
     if (status == UV_ECANCELED) {
@@ -3925,6 +3929,7 @@ class ReadFileJob final : public AsyncWrap, public ThreadPoolWork {
   uint64_t limit_;
   int flags_;
   bool track_fd_;
+  bool is_promise_ = false;
   bool scheduled_ = false;
   // Results (written on the thread pool thread, read on the loop thread).
   uint64_t size_ = 0;
@@ -3942,7 +3947,7 @@ class ReadFileJob final : public AsyncWrap, public ThreadPoolWork {
 // step.
 //
 // JS: const job = new WriteFileJob(path, flags, mode, buffer);
-//     job.ondone = (err) => {...}; job.run();
+//     job.ondone = (err) => {...}; job.run(isPromise);
 // `err` carries the syscall that failed ('open', 'write' or 'close'); the file
 // descriptor opened here is always closed.
 class WriteFileJob final : public AsyncWrap, public ThreadPoolWork {
@@ -3979,8 +3984,10 @@ class WriteFileJob final : public AsyncWrap, public ThreadPoolWork {
       return;
     }
     job->scheduled_ = true;
+    job->is_promise_ = args[0]->IsTrue();
     job->ClearWeak();
     FS_ASYNC_TRACE_BEGIN0(UV_FS_WRITE, job)
+    env->TrackFsJob(job->is_promise_);
     job->ScheduleWork();
   }
 
@@ -4012,6 +4019,7 @@ class WriteFileJob final : public AsyncWrap, public ThreadPoolWork {
   void AfterThreadPoolWork(int status) override {
     Environment* env = AsyncWrap::env();
     std::unique_ptr<WriteFileJob> self(this);
+    env->UntrackFsJob(is_promise_);
     CHECK(status == 0 || status == UV_ECANCELED);
     FS_ASYNC_TRACE_END0(UV_FS_WRITE, this)
     if (status == UV_ECANCELED || !env->can_call_into_js()) return;
@@ -4084,6 +4092,7 @@ class WriteFileJob final : public AsyncWrap, public ThreadPoolWork {
   size_t length_ = 0;
   const int flags_;
   const int mode_;
+  bool is_promise_ = false;
   bool scheduled_ = false;
   int error_ = 0;
   const char* syscall_ = nullptr;
