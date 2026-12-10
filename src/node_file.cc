@@ -1839,6 +1839,33 @@ static void ClearReadOnlyAttributeW(const std::filesystem::path& path,
 }
 #endif
 
+static std::optional<std::string> DeniedRmPath(
+    Environment* env, const std::filesystem::path& path) {
+  std::error_code error;
+  std::filesystem::recursive_directory_iterator it(path, error), end;
+  if (error == std::errc::no_such_file_or_directory) {
+    return std::nullopt;
+  }
+  if (error) {
+    return ConvertPathToUTF8(path);
+  }
+
+  while (it != end) {
+    std::string entry = ConvertPathToUTF8(it->path());
+    if (!env->permission()->is_granted(
+            env, permission::PermissionScope::kFileSystemWrite, entry) &&
+        !env->permission()->warning_only()) {
+      return entry;
+    }
+    it.increment(error);
+    if (error) {
+      // Do not remove entries when traversal did not reach the end.
+      return ConvertPathToUTF8(path);
+    }
+  }
+  return std::nullopt;
+}
+
 static void RmSync(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
   Isolate* isolate = env->isolate();
@@ -1861,6 +1888,17 @@ static void RmSync(const FunctionCallbackInfo<Value>& args) {
   int maxRetries = args[1].As<Int32>()->Value();
   int recursive = args[2]->IsTrue();
   int retryDelay = args[3].As<Int32>()->Value();
+
+  if (recursive &&
+      file_status.type() == std::filesystem::file_type::directory &&
+      env->permission()->enabled()) {
+    // Check the whole tree before remove_all can remove any of its entries.
+    if (auto denied = DeniedRmPath(env, file_path)) {
+      permission::Permission::ThrowAccessDenied(
+          env, permission::PermissionScope::kFileSystemWrite, *denied);
+      return;
+    }
+  }
 
   // File is a directory and recursive is false
   if (file_status.type() == std::filesystem::file_type::directory &&
@@ -1968,6 +2006,31 @@ static void RmSync(const FunctionCallbackInfo<Value>& args) {
   std::string message = "Unknown error: " + error.message();
   return env->ThrowErrnoException(
       UV_UNKNOWN, "rm", message.c_str(), path_c_str);
+}
+
+static std::optional<std::string> DeniedMkdirpPath(Environment* env,
+                                                   std::filesystem::path path) {
+  path = path.parent_path();
+  while (!path.empty()) {
+    std::error_code error;
+    if (std::filesystem::symlink_status(path, error).type() !=
+        std::filesystem::file_type::not_found) {
+      break;
+    }
+
+    std::string component = ConvertPathToUTF8(path);
+    if (!env->permission()->is_granted(
+            env, permission::PermissionScope::kFileSystemWrite, component) &&
+        !env->permission()->warning_only()) {
+      return component;
+    }
+    auto parent = path.parent_path();
+    if (parent == path) {
+      break;
+    }
+    path = std::move(parent);
+  }
+  return std::nullopt;
 }
 
 int MKDirpSync(uv_loop_t* loop,
@@ -2173,6 +2236,16 @@ static void MKDir(const FunctionCallbackInfo<Value>& args) {
         req_wrap_async,
         permission::PermissionScope::kFileSystemWrite,
         path.ToStringView());
+    if (mkdirp && env->permission()->enabled()) {
+      if (auto denied = DeniedMkdirpPath(env, path.ToPath())) {
+        permission::Permission::AsyncThrowAccessDenied(
+            env,
+            req_wrap_async,
+            permission::PermissionScope::kFileSystemWrite,
+            *denied);
+        return;
+      }
+    }
     FS_ASYNC_TRACE_BEGIN1(
         UV_FS_UNLINK, req_wrap_async, "path", TRACE_STR_COPY(*path))
     AsyncCall(env,
@@ -2189,6 +2262,13 @@ static void MKDir(const FunctionCallbackInfo<Value>& args) {
         env,
         permission::PermissionScope::kFileSystemWrite,
         path.ToStringView());
+    if (mkdirp && env->permission()->enabled()) {
+      if (auto denied = DeniedMkdirpPath(env, path.ToPath())) {
+        permission::Permission::ThrowAccessDenied(
+            env, permission::PermissionScope::kFileSystemWrite, *denied);
+        return;
+      }
+    }
     FSReqWrapSync req_wrap_sync("mkdir", *path);
     FS_SYNC_TRACE_BEGIN(mkdir);
     if (mkdirp) {
